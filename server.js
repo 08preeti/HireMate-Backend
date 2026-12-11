@@ -1,0 +1,55 @@
+import { env } from "./src/config/env.js";
+import { connectDB } from "./src/config/db.js";
+import app from "./src/app.js";
+import mongoose from "mongoose";
+import { startLocationCleanup } from "./src/services/locationService.js";
+import { attachTrackingSocket } from "./src/services/trackingSocket.js";
+import { startScheduler } from "./src/services/scheduler.js";
+import { backfillReportDueDates, backfillReportTargets } from "./src/services/reportBackfill.js";
+
+connectDB()
+  .then(async () => {
+    // Link older reports to the account they are about (needed for "Reports about me"). Never blocks startup.
+    try {
+      const fixed = await backfillReportTargets();
+      if (fixed)
+        console.log(
+          `🔗 Linked ${fixed} older report(s) to the reported account`,
+        );
+    } catch (err) {
+      console.error("[reports] backfill skipped:", err.message);
+    }
+    // Give older open reports their review deadline. Never blocks startup.
+    try {
+      const dated = await backfillReportDueDates();
+      if (dated) console.log(`⏱️  Set a review deadline on ${dated} older open report(s)`);
+    } catch (err) {
+      console.error("[reports] deadline backfill skipped:", err.message);
+    }
+    startLocationCleanup();
+    // Scheduled announcements + JARVIS telemetry retention. Returns null in tests / when disabled.
+    const scheduler = startScheduler();
+    const server = app.listen(env.port, () =>
+      console.log(`🚀 Server running on http://localhost:${env.port}`),
+    );
+    const io = attachTrackingSocket(server);
+
+    // Render sends SIGTERM on every deploy: stop taking requests, then close the database.
+    const shutdown = (signal) => {
+      console.log(`${signal} received, shutting down`);
+      io.close();
+      server.close(() =>
+        Promise.resolve(scheduler?.stop())
+          .catch(() => {})
+          .then(() => mongoose.connection.close())
+          .finally(() => process.exit(0)),
+      );
+      setTimeout(() => process.exit(1), 10_000).unref();
+    };
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
+    process.on("SIGINT", () => shutdown("SIGINT"));
+  })
+  .catch((err) => {
+    console.error("❌ MongoDB error:", err);
+    process.exit(1);
+  });
